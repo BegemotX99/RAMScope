@@ -11,6 +11,9 @@ namespace RamScope {
         public ulong? Address;
         public ulong? Pfn;
         public bool Fatal, Listing, Imprecise;
+        public Dimm Module;
+        public DateTime? Occurred;
+        public bool IsWhea => Origin!=null && Origin.StartsWith("WHEA ",StringComparison.Ordinal);
         // Render descriptions on demand so changing languages never re-reads a report or event log.
         public string Origin, When, FileName;
         public int ErrorNumber;
@@ -21,7 +24,7 @@ namespace RamScope {
             (When??(ErrorNumber>0?T.ErrorNumber+ErrorNumber:ImportedList?T.List:T.Manual));
         public string Line {
             get { return string.Join("  |  ", new[]{Stamp, Source, Address.HasValue ? Num.Hex(Address.Value) : "—",
-                Pfn.HasValue ? Num.Hex(Pfn.Value) : "—", (Fatal ? T.CriticalPrefix : "")+Description()}); }
+                Pfn.HasValue ? Num.Hex(Pfn.Value) : "—", (Fatal ? T.CriticalPrefix : "")+Description()+(Module==null?"":"  •  "+Module.Name)}); }
         }
     }
     sealed class Page {
@@ -46,6 +49,8 @@ namespace RamScope {
     }
     sealed class Scan {
         public PhysicalMap Map;
+        public List<Dimm> Modules=new List<Dimm>();
+        public TimingSet Timings=new TimingSet();
         public Func<string> HardwareText=()=>"", PfaText=()=>"", DiagnosticText=()=>T.NoTest;
         public int Days;
         public bool Limited;
@@ -92,6 +97,7 @@ namespace RamScope {
             if (Map.Fault!=null) s.AppendLine(T.NoMap+Map.Fault);
             s.AppendLine(PfaText()).AppendLine(T.RamMap+Map.Runs.Count+T.MapRangeHint);
             if (Imported.Length>0) s.AppendLine(Imported);
+            s.AppendLine().AppendLine(TimingSet.Inventory(this));
             s.AppendLine().AppendLine(T.PagesHeading);
             if(!Results.Any(x=>x.Pfn.HasValue)) s.AppendLine(T.NoPfns);
             else s.AppendLine(T.PageColumns);
@@ -104,8 +110,10 @@ namespace RamScope {
     }
     static class Whea {
         const string Provider="Microsoft-Windows-WHEA-Logger";
-        public static Scan Read(int days) {
+        public static Scan Read(int days,bool firmware=true) {
             var s=new Scan{Map=PhysicalMap.Read(),PfaText=PhysicalMap.Pfa(),HardwareText=PhysicalMap.Hardware(),Days=days};
+            s.Modules=Dimm.Read(s.Timings);
+            if(firmware) s.Timings.ReadFirmware();
             string filter="*[System[Provider[@Name='"+Provider+"']"+
                 (days==0?"":" and TimeCreated[timediff(@SystemTime) <= "+(days*86400000L).ToString(CultureInfo.InvariantCulture)+"]")+"]]";
             try {
@@ -121,8 +129,11 @@ namespace RamScope {
                                 if(!s.EventTypes.ContainsKey(id)) s.EventTypes[id]=0;
                                 s.EventTypes[id]++;
                                 if(id!=22 && id!=23 && (id<46 || id>49) && id!=1 && id!=2 && id!=3) { s.Other++; continue; }
-                                var ts=(ev.TimeCreated??DateTime.MinValue).ToString("dd.MM.yyyy HH:mm:ss")+"  #"+ev.RecordId;
+                                var date=ev.TimeCreated;
+                                var ts=(date?.ToString("dd.MM.yyyy HH:mm:ss")??"—")+"  #"+ev.RecordId;
+                                int index=s.Results.Count;
                                 Parse(s,id,ts,ev.ToXml());
+                                for(;index<s.Results.Count;index++) s.Results[index].Occurred=date?.ToLocalTime();
                             } catch(Exception) { s.Skipped++; }
                         }
                     }
@@ -177,7 +188,15 @@ namespace RamScope {
                 var addr=Number(fields,"PhysicalAddress");
                 var mask=Number(fields,"PhysicalAddressMask");
                 var type=Number(fields,"ErrorType");
-                AddMemory(s,label,stamp,id==22 || id==46,bits,addr,mask,type);
+                AddMemory(s,label,stamp,id==22 || id==46,bits,addr,mask,type,Number(fields,"ModuleHandle"));
+                // Some event templates omit ModuleHandle while the original memory section carries it.
+                var found=s.Results.Last();
+                if(record!=null && !fields.ContainsKey("ModuleHandle") && found.Pfn.HasValue && s.Modules.Count>0) {
+                    var detail=new Scan{Map=s.Map,Modules=s.Modules};
+                    Decode(detail,label,stamp,record,found.Fatal);
+                    var matches=detail.Results.Where(x=>x.Address==addr && x.Pfn==found.Pfn).ToArray();
+                    if(matches.Length==1) found.Module=matches[0].Module;
+                }
                 return;
             }
             if (id!=1 && id!=2 && id!=3 && id!=48 && id!=49) { s.Other++; return; }
@@ -192,9 +211,9 @@ namespace RamScope {
             string t; ulong n;
             return d.TryGetValue(name,out t)&&Num.Try(t,out n)?(ulong?)n:null;
         }
-        static void AddMemory(Scan s,string name,string stamp,bool fatal,ulong? flags,ulong? addr,ulong? mask,ulong? type) {
+        static void AddMemory(Scan s,string name,string stamp,bool fatal,ulong? flags,ulong? addr,ulong? mask,ulong? type,ulong? handle) {
             ulong f=flags??0;
-            var r=new Finding{Origin=name,When=stamp,Fatal=fatal,Address=addr};
+            var r=new Finding{Origin=name,When=stamp,Fatal=fatal,Address=addr,Module=Dimm.Resolve(s.Modules,flags,handle)};
             Func<string> reason;
             if ((f&2)==0 || !addr.HasValue) reason=()=>T.InvalidBits;
             else if (addr.Value<0x100000 || (addr.Value>>12)>Num.MaxPfn) reason=()=>T.AddressBounds;
@@ -241,7 +260,8 @@ namespace RamScope {
                 uint severity=BitConverter.ToUInt32(b,i+48);
                 if (severity>2) { s.Unknown++; continue; }
                 AddMemory(s,name+" CPER",stamp,fatal || severity==1 || BitConverter.ToUInt32(b,12)==1,BitConverter.ToUInt64(b,start),
-                    BitConverter.ToUInt64(b,start+16),BitConverter.ToUInt64(b,start+24),b[start+72]);
+                    BitConverter.ToUInt64(b,start+16),BitConverter.ToUInt64(b,start+24),b[start+72],
+                    BitConverter.ToInt32(b,i+4)>=80?(ulong?)BitConverter.ToUInt16(b,start+78):null);
             }
             return sections.Count!=0;
         }

@@ -84,7 +84,7 @@ namespace RamScope {
         }
         public static string[] Initialize(string[] args) {
             if(args.Length>0 && args[0].StartsWith("--lang=",StringComparison.Ordinal)) {
-                if(args.Length<2 || (args[1]!="--manage" && args[1]!="--review") ||
+                if(args.Length<2 || (args[1]!="--manage" && args[1]!="--review" && args[1]!="--verify") ||
                     (args[0]!="--lang=ru" && args[0]!="--lang=en"))
                     throw new ArgumentException(T.LanguageInvalid);
                 Select(args[0]=="--lang=ru"?LanguageMode.Russian:LanguageMode.English,null);

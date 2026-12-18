@@ -7,8 +7,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyTitle("RamScope")]
 [assembly: AssemblyProduct("RamScope")]
 [assembly: AssemblyDescription("WHEA and MemTest86 memory page report for Windows")]
-[assembly: AssemblyInformationalVersion("1.2.0")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyInformationalVersion("1.3.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 namespace RamScope {
     static class Program {
@@ -22,8 +22,14 @@ namespace RamScope {
             Application.ThreadException+=(s,e)=>Ui.Error(e.Exception);
             try {
                 args=Language.Initialize(args);
+                Preferences.Read(Preferences.FileName);
+                Appearance.Palette();
                 if (args.Length==0) { Application.Run(new MainWindow()); return 0; }
                 if (!BootStore.Admin) throw new UnauthorizedAccessException(T.UseMain);
+                if(args.Length==1 && args[0]=="--verify") {
+                    Ui.TextReport(Tracking.Verify(),T.VerifyTitle);
+                    return 0;
+                }
                 if(args.Length==1 && args[0]=="--manage") return Review.Open(null);
                 if(args.Length>=2 && args.Length<=65 && args[0]=="--review") {
                     if(args.Skip(1).Any(x=>!x.StartsWith("0x",StringComparison.OrdinalIgnoreCase)))

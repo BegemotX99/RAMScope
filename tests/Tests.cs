@@ -53,6 +53,14 @@ namespace RamScope {
             BitConverter.GetBytes(0x123456789UL).CopyTo(b,216);
             Func<string> raw=()=>"<Event><EventData><Data Name='RawData'>"+BitConverter.ToString(b).Replace("-","")+"</Data></EventData></Event>";
             Log(scan,2,raw());Check(scan.Results.Last().Pfn==0x123456,"CPER physical memory section");
+            var dimm=new Dimm{Handle=0x42};
+            scan.Modules.Add(dimm);b[202]=2;b[278]=0x42;
+            Log(scan,2,raw());Check(scan.Results.Last().Module==dimm,"CPER module handle");
+            Log(scan,47,raw().Replace("</EventData>","<Data Name='ValidBits'>2</Data><Data Name='PhysicalAddress'>0x123456789</Data></EventData>"));
+            Check(scan.Results.Last().Module==dimm,"raw handle on compact event");
+            Log(scan,47,raw().Replace("</EventData>","<Data Name='ValidBits'>2</Data><Data Name='PhysicalAddress'>0x123456790</Data></EventData>"));
+            Check(scan.Results.Last().Module==null,"mismatched raw address never used for slot");
+            b[202]=0;b[278]=0;
             var synthetic=Example();
             b[104]=4;Log(synthetic,2,raw()); Log(synthetic,47,raw().Replace("</EventData>","<Data Name='ValidBits'>2</Data><Data Name='PhysicalAddress'>0x10000000</Data></EventData>"));
             b[104]=0x40;Log(synthetic,2,raw());
@@ -162,7 +170,148 @@ namespace RamScope {
                 Check(mem.Current.Same(start),"restore access "+(allowed.HasValue?allowed.Value.ToString():"unset"));
             }
         }
+        static void ModulesAndTiming() {
+            var names=System.Text.Encoding.ASCII.GetBytes("DIMM A1\0Bank 0\0ModuleCo\0DDR4-test\0\0");
+            var raw=new byte[8+34+names.Length];
+            BitConverter.GetBytes(raw.Length-8).CopyTo(raw,4);
+            raw[8]=17;raw[9]=34;raw[10]=32;
+            BitConverter.GetBytes((ushort)16384).CopyTo(raw,20);
+            raw[24]=1;raw[25]=2;raw[26]=26;raw[31]=3;raw[34]=4;
+            BitConverter.GetBytes((ushort)3200).CopyTo(raw,29);
+            BitConverter.GetBytes((ushort)2400).CopyTo(raw,40);
+            names.CopyTo(raw,42);
+            var s=Example();
+            s.Modules=Dimm.Parse(raw);
+            var d=s.Modules.Single();
+            Check(d.Handle==32 && d.Slot=="DIMM A1" && d.Bank=="Bank 0" && d.MiB==16384 && d.Type=="DDR4","SMBIOS type 17 locator and capacity");
+            Check(d.Rate=="2400 / 3200 MT/s" && d.Maker=="ModuleCo" && d.Model=="DDR4-test","manufacturer and configured speed");
+            Check(d.Clock.Contains("1200 MHz"),"nominal DDR clock derived from configured rate");
+            Check(SpdBase.Crc(System.Text.Encoding.ASCII.GetBytes("123456789"),9)==0x31C3,"JEDEC CRC reference");
+            var spd=new byte[128];spd[1]=0x11;spd[2]=12;spd[21]=5;
+            spd[24]=spd[25]=spd[26]=112;spd[123]=unchecked((byte)-50);spd[27]=1;spd[28]=8;
+            BitConverter.GetBytes(SpdBase.Crc(spd,126)).CopyTo(spd,126);
+            var merged=new byte[raw.Length+140];
+            raw.CopyTo(merged,0);BitConverter.GetBytes(merged.Length-8).CopyTo(merged,4);
+            merged[raw.Length]=130;merged[raw.Length+1]=138;merged[raw.Length+4]=32;merged[raw.Length+8]=128;
+            spd.CopyTo(merged,raw.Length+10);
+            string profile=Dimm.Parse(merged).Single().Profile;
+            Check(profile.Contains("15, 17") && profile.Contains("13.95") && profile.Contains("tRAS  33"),"native type 130 DDR4 profile and signed fine timebase");
+            merged[raw.Length+35]^=1;
+            Check(Dimm.Parse(merged).Single().Profile==null,"invalid DDR4 CRC rejected");
+            var block=new SpdBase();block.Add(spd,0,0,64);
+            Check(block.Describe()==null,"partial SPD suppressed");
+            block.Add(spd,64,64,64);
+            Check(block.Describe()==profile,"reassemble matching SPD blocks");
+            block.Add(new byte[]{99},0,0,1);
+            Check(block.Describe()==null,"overlapping SPD conflict rejected");
+            raw[raw.Length-1]=1;Check(Dimm.Parse(raw).Count==0,"truncated SMBIOS strings");
+            raw[raw.Length-1]=0;raw[9]=0;Check(Dimm.Parse(raw).Count==0,"invalid SMBIOS length");
+            Check(Dimm.Resolve(s.Modules,2,32)==null && Dimm.Resolve(s.Modules,0x20000,33)==null && Dimm.Resolve(new[]{d,d},0x20000,32)==null,"handle must be unique and valid");
+            Log(s,47,Xml("0x12001000","0x20002").Replace("</EventData>","<Data Name='ModuleHandle'>32</Data></EventData>"));
+            Check(s.Results.Single().Module==d&&s.Results.Single().Line.Contains("DIMM A1"),"map WHEA module by SMBIOS handle");
+            var t=s.Timings;
+            t.Field("X","DRAM tCL,Auto");t.Field("X","tRAS=65535");t.Field("X","clock=2400");t.Field("X","tRP=12 ns");
+            Check(t.Display()==T.NoTiming,"no inferred timing");
+            t.Field("X","DRAM CAS Latency (tCL),16;[Optional:Auto]");t.Field("X","tRCD=17");t.Field("X","RAS Precharge=17");t.Field("X","tRAS=36 clocks");t.Field("X","Command Rate=2T");
+            Check(t.Display().Contains("CL 16") && t.Display().Contains("tRAS 36") && t.Display().Contains("CR 2"),"firmware cycles");
+            t.Field("X","tCL:18");
+            Check(t.Display().Contains("CL —")&&!t.Display().Contains("CL 16"),"conflicting cycle values hidden");
+            Check(s.Report().Contains("ModuleCo") && s.Report().Contains("tRCD 17"),"native timings included in report");
+            var oem=System.Text.Encoding.ASCII.GetBytes("Memory tCL=14\0tRP=15\0\0");
+            var bios=new byte[oem.Length+13];
+            BitConverter.GetBytes(bios.Length-8).CopyTo(bios,4);
+            bios[8]=11;bios[9]=5;bios[12]=2;oem.CopyTo(bios,13);
+            var ts=new TimingSet();Dimm.Parse(bios,ts);
+            Check(ts.Display().Contains("CL 14") && ts.Display().Contains("tRP 15"),"SMBIOS OEM timings");
+        }
+        static void Monitoring() {
+            var s=Example();
+            Log(s,47,Xml("0x12001000"));Log(s,46,Xml("0x12002000"));
+            s.Results[0].Occurred=s.At.AddDays(-3);
+            s.Results[1].Occurred=s.At;
+            s.Results.AddRange(Import.Input("0xABC",true));
+            var graph=Tracking.Days(s);
+            Check(graph.Count==30 && graph[s.At.Date][1]==1 && graph.Values.Sum(x=>x.Sum())==2,"daily WHEA only");
+            Check(graph[s.At.Date.AddDays(-1)].Sum()==0 && graph[s.At.Date.AddDays(-3)][0]==1,"empty days and severity");
+            s.Days=0;s.Results[0].Occurred=s.At.AddYears(-5);
+            Check(Tracking.Days(s).Count==366,"bound full-log chart");
+            s.Days=30;
+            var state=new State(new ulong[]{0x12002,0xD0000},false);
+            var boot=s.At.AddDays(-1).ToUniversalTime();
+            var verify=Tracking.Check(state,s,boot,boot.AddDays(-1),"");
+            Check(verify.Contains(T.RebootSeen)&&verify.Contains(T.VisibleMap+"    /    1")&&verify.Contains(T.AbsentMap+"    /    0"),"boot map and log evidence");
+            Check(Tracking.Check(state,s,boot,DateTime.UtcNow,"").Contains(T.RebootNeeded),"pending restart");
+            s.Map.FaultText=()=>T.NoMap;
+            Check(Tracking.Check(state,s,boot,null,"").Contains(T.UnknownMap),"incomplete map");
+            Check(Language.Initialize(new[]{"--lang=en","--verify"}).Single()=="--verify","verification helper language");
+            var snap=Snapshot.Capture(s);
+            var clone=Snapshot.Parse(snap.Encode());
+            Check(clone.Encode()==snap.Encode() && clone.Counts[0xABC]==0 && clone.Extras,"snapshot round trip");
+            var next=Example();Log(next,47,Xml("0x12002000"));Log(next,47,Xml("0x22000000"));
+            string comparison=clone.Compare(Snapshot.Capture(next));
+            Check(comparison.Contains(T.NewPages+"   •   1")&&comparison.Contains(T.GonePages+"   •   2")&&comparison.Contains(T.BothPages+"   •   1"),"new, missing and recurring pages");
+            Throws(()=>Snapshot.Parse(snap.Encode().Replace("0x12002","0x12001")),"duplicate snapshot PFN");
+            Throws(()=>Snapshot.Parse(snap.Encode()+"extra"),"trailing snapshot junk");
+            Throws(()=>Snapshot.Parse(snap.Encode().Split('\n')[0]),"missing snapshot data");
+            Check(LiveWatch.Inspect(Map(),47,Xml("0x12345678")).Results.Count==1,"live memory event");
+            Check(!LiveWatch.Inspect(Map(),17,Xml("0x12345678")).Results.Any(),"live ignores PCIe");
+            Check(PageChart.Level(s.Group().First())==4,"critical map priority");
+        }
+        static void Buffers() {
+            Check(LoadTest.Limit(500)==0 && LoadTest.Limit(600)==88 && LoadTest.Limit(2048)==1024 && LoadTest.Limit(64000)==4096,"memory budget");
+            int last=0;
+            var token=System.Threading.CancellationToken.None;
+            Check(LoadTest.Run(2,1,token,i=>last=i)==T.LoadOk && last==100,"six fill and verify patterns");
+            string mismatch=LoadTest.Run(1,1,token,i=>{},b=>b[0][7]^=1);
+            Check(mismatch.Contains(T.Mismatch+"0x1C")&&mismatch.Contains(T.NoBufferPfn),"injected corruption has only buffer offset");
+            Throws(()=>LoadTest.Run(1,1,new System.Threading.CancellationToken(true),i=>{}),"cancel stress");
+            Throws(()=>LoadTest.Run(4097,1,token,i=>{}),"reject oversized test");
+            Check(LoadTest.Latency(1,token,i=>last=i)>0 && last==100,"native dependent-load latency");
+            Throws(()=>LoadTest.Latency(1,new System.Threading.CancellationToken(true),i=>{}),"cancel latency");
+        }
+        static void Updates() {
+            var path=Path.Combine(Path.GetTempPath(),"RAMScopeTest-"+Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(path);
+            string pref=Path.Combine(path,"options.txt");
+            string dir=Path.Combine(path,"v1.3.0");
+            string dest=Path.Combine(dir,"RAMScope.exe");
+            try {
+                Preferences.Read(pref);
+                Check(!Preferences.Dark&&!Preferences.Automatic&&Preferences.Alerts&&!File.Exists(pref),"no update traffic by default");
+                Preferences.Write(pref,true,false,true); Preferences.Read(pref);
+                Check(Preferences.Dark&&Preferences.Automatic&&!Preferences.Alerts,"persist theme, notifications and updates");
+                File.WriteAllText(pref,"invalid");Preferences.Read(pref);
+                Check(!Preferences.Dark&&!Preferences.Automatic,"invalid options fail closed");
+                var exe=File.ReadAllBytes(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"RamScope.exe"));
+                Func<byte[],string> hash=bytes=>{
+                    using(var sha=System.Security.Cryptography.SHA256.Create())return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();
+                };
+                var sums=System.Text.Encoding.ASCII.GetBytes(hash(exe)+"  RAMScope.exe\n");
+                Func<string,byte[],Updater.Asset> file=(name,bytes)=>new Updater.Asset{name=name,size=bytes.Length,digest="sha256:"+hash(bytes),
+                    browser_download_url="https://github.com/BegemotX99/RAMScope/releases/download/v1.3.0/"+name};
+                var json=new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(new Updater.Release{tag_name="v1.3.0",draft=false,prerelease=false,
+                    assets=new[]{file("RAMScope.exe",exe),file("SHA256SUMS.txt",sums)}});
+                var older=new Version(1,2,0,0);
+                var release=Updater.Parse(json,older);
+                Check(release!=null && Updater.Parse(json,new Version(1,3,0,0))==null && Updater.Parse(json,new Version(1,4,0,0))==null,"only a newer stable release");
+                Throws(()=>Updater.Parse(json.Replace("v1.3.0","v1.3.0-beta"),older),"ignore pre-release tag");
+                Throws(()=>Updater.Parse(json.Replace("github.com","example.com"),older),"reject foreign assets");
+                Check(!Updater.Redirect(new Uri("http://release-assets.githubusercontent.com/")) &&
+                    !Updater.Redirect(new Uri("https://release-assets.githubusercontent.com.example.org/")) &&
+                    Updater.Redirect(new Uri("https://release-assets.githubusercontent.com/")),"HTTPS redirect scope");
+                Check(Updater.Stage(release,exe,sums,path)==dest && File.Exists(dest),"verified offline portable update");
+                Check(Updater.Stage(release,exe,sums,path)==dest,"same verified update reusable");
+                exe[0]^=1;Throws(()=>Updater.Verify(release,exe,sums),"tampered download rejected");
+                exe[0]^=1;sums[0]^=1;Throws(()=>Updater.Verify(release,exe,sums),"tampered checksums rejected");
+            } finally {
+                if(File.Exists(pref)) File.Delete(pref);
+                if(File.Exists(dest)) File.Delete(dest);
+                if(Directory.Exists(dir)) Directory.Delete(dir);
+                Directory.Delete(path);
+            }
+        }
         static void Picture(Form f,string dir,string file) {
+            Appearance.Apply(f);
             var controls=f.Controls.Cast<Control>().ToArray();
             using(var surface=new Panel{Size=f.ClientSize,BackColor=f.BackColor,Font=f.Font}) {
                 surface.Controls.AddRange(controls);
@@ -250,6 +399,32 @@ namespace RamScope {
                 grid.Rows[0].Cells[0].Value=true;
                 Picture(f,dir,"sample");
                 Check(f.Controls.OfType<Panel>().SelectMany(p=>p.Controls.OfType<Button>()).Any(x=>x.Text==T.Review && x.Enabled),"selection enables review");
+                Preferences.Dark=true;Appearance.Palette();Appearance.Apply(f);
+                f.SwitchLanguage(Language.Mode);
+                Picture(f,dir,"dark");
+                Check(grid.BackgroundColor==Appearance.Surface && grid.Rows[0].Cells[1].InheritedStyle.ForeColor==Ui.Ink &&
+                    grid.Rows[0].Cells[1].InheritedStyle.BackColor==Appearance.Surface,"dark grid contrast");
+                Preferences.Dark=false;Appearance.Palette();Appearance.Apply(f);f.SwitchLanguage(Language.Mode);
+                using(var options=f.Options()) Picture(options,dir,"settings");
+                using(var compare=MainWindow.CompareDialog(s)) Picture(compare,dir,"compare");
+                using(var load=LoadTest.Dialog()) Picture(load,dir,"stress");
+                var data=Example();
+                for(int i=0;i<30;i++) {
+                    int hits=new[]{1,0,2,1,0,0,4,1,3,0,5,4,0,1,0,4,0,0,3,1,2,7,2,0,0,1,2,4,6,3}[i];
+                    for(int j=0;j<hits;j++) {
+                        Log(data,j>=5?46:47,Xml(Num.Hex(0x10000000UL+((ulong)(i*i%159)*0x2B000000)+((ulong)j*8192))));
+                        data.Results.Last().Occurred=data.At.AddDays(i-29);
+                    }
+                }
+                using(var history=Ui.Chart(data,false)) Picture(history,dir,"history");
+                using(var chart=Ui.Chart(data,true)) {
+                    Picture(chart,dir,"map");
+                    var heat=chart.Controls.OfType<PageChart>().Single();
+                    ulong end=heat.Last;
+                    while(heat.Zoom(0)) {}
+                    Check(heat.Step==1 && !heat.Zoom(-1) && heat.Last<=320,"zoom down to individual PFNs");
+                    heat.ResetView(); Check(heat.Last==end,"map reset");
+                }
                 var start=Language.Mode;
                 f.Add(Import.Input("0x1ACDEF800",false),null);
                 grid.Rows[0].Cells[0].Value=true;
@@ -283,10 +458,19 @@ namespace RamScope {
         }
         [STAThread] public static int Main(string[] args) {
             try {
-                Logs(); Imports(); Boot(); Languages();
+                Logs(); Imports(); Boot(); Languages(); ModulesAndTiming(); Monitoring(); Buffers(); Updates();
                 if(args.Contains("--scan")) {
-                    var s=Whea.Read(30);Console.WriteLine(s.Summary());Console.WriteLine("Events "+s.Events+"  |  memory "+s.Results.Count+"  |  runs "+s.Map.Runs.Count);
+                    var s=Whea.Read(30);
+                    Console.WriteLine("DIMM slots "+s.Modules.Count+" • native cycle data "+(s.Timings.Display()!=T.NoTiming)+" • valid DDR4 SPD "+s.Modules.Count(m=>m.Profile!=null));
+                    Console.WriteLine(s.Summary());Console.WriteLine("Events "+s.Events+"  |  memory "+s.Results.Count+"  |  runs "+s.Map.Runs.Count);
                     Check(s.Error==null && s.Map.Fault==null,"read-only live smoke");
+                    using(var watcher=new System.Diagnostics.Eventing.Reader.EventLogWatcher(new System.Diagnostics.Eventing.Reader.EventLogQuery(
+                        "System",System.Diagnostics.Eventing.Reader.PathType.LogName,LiveWatch.Filter))) {
+                        watcher.EventRecordWritten+=(sender,a)=>a.EventRecord?.Dispose();
+                        watcher.Enabled=true;
+                        Check(watcher.Enabled,"read-only subscription start");
+                        watcher.Enabled=false;
+                    }
                 }
                 if(args.Length>1 && args[0]=="--screens") { Application.EnableVisualStyles();Screens(args[1]); }
                 Console.WriteLine("Passed "+count); return 0;
