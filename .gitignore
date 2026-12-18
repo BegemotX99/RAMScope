@@ -1,0 +1,13 @@
+/bin/
+/artifacts/
+/screens/
+*.user
+*.suo
+.vs/
+*.exe
+*.pdb
+*.zip
+*.bcd
+*.evtx
+*.log
+RamScope-*.txt
