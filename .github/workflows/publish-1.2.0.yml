@@ -1,0 +1,65 @@
+name: Publish RAMScope v1.2.0
+
+on:
+  push:
+    branches: [main]
+    paths: ['releases/v1.2.0.md']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-1.2.0
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'BegemotX99/RAMScope' && startsWith(github.event.head_commit.message, 'Publish RAMScope v1.2.0')
+    runs-on: windows-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Windows x64 application and run offline checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./Build.ps1 -Test
+          ./bin/TestRamScope.exe --screens ./bin/screens
+          if ($LASTEXITCODE) { throw 'WinForms checks failed' }
+          $version = [Reflection.AssemblyName]::GetAssemblyName((Resolve-Path ./bin/RamScope.exe).Path).Version
+          if ($version.ToString() -ne '1.2.0.0') { throw 'Unexpected assembly version' }
+      - name: Package tracked source, rebuild and compare SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path artifacts | Out-Null
+          git archive --format=zip --prefix=RAMScope-1.2.0/ --output=artifacts/RAMScope-1.2.0-source.zip HEAD
+          if ($LASTEXITCODE) { throw 'git archive failed' }
+          Expand-Archive -LiteralPath artifacts/RAMScope-1.2.0-source.zip -DestinationPath bin/check
+          ./bin/check/RAMScope-1.2.0/Build.ps1 -Test
+          $built = (Get-FileHash bin/RamScope.exe -Algorithm SHA256).Hash
+          $rebuilt = (Get-FileHash bin/check/RAMScope-1.2.0/bin/RamScope.exe -Algorithm SHA256).Hash
+          if ($built -ne $rebuilt) { throw 'Source archive produced a different executable' }
+          Copy-Item -LiteralPath bin/RamScope.exe -Destination artifacts/RAMScope.exe
+          Copy-Item -LiteralPath AGENTS.md -Destination artifacts/AGENTS.md
+          $lines = foreach ($name in 'RAMScope.exe','RAMScope-1.2.0-source.zip','AGENTS.md') {
+            $sha = (Get-FileHash -LiteralPath "artifacts/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$sha  $name"
+          }
+          [IO.File]::WriteAllText("$PWD/artifacts/SHA256SUMS.txt", ($lines -join [char]10) + [char]10, [Text.Encoding]::ASCII)
+          $lines
+      - name: Create the versioned release with all four assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ref = git ls-remote --tags origin refs/tags/v1.2.0
+          if ($LASTEXITCODE -or $ref) { throw 'Cannot confirm a new tag' }
+          $files = @('artifacts/RAMScope.exe','artifacts/RAMScope-1.2.0-source.zip','artifacts/AGENTS.md','artifacts/SHA256SUMS.txt')
+          gh release create v1.2.0 --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "RAMScope 1.2.0 · English and Russian interfaces / Выбор языка" --notes-file releases/v1.2.0.md --latest @files
+          if ($LASTEXITCODE) { throw 'Release failed' }
