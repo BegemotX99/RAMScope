@@ -1,0 +1,78 @@
+# RAMScope
+
+[Русская версия](README.ru.md) · [Download for Windows x64](https://github.com/BegemotX99/RAMScope/releases/latest) · [Contributor guide](AGENTS.md)
+
+RAMScope helps you decide whether recurring RAM errors point to the same **4 KiB physical page**. It reads Windows hardware events and memory-test reports, groups observations by page frame number (PFN), and lets you review selected pages before requesting an exclusion at boot.
+
+**Windows 10 or 11 x64 · .NET Framework 4.8 · Russian interface · Portable, unsigned EXE**
+
+> **Start with the report.** A faulty module can corrupt data. Back up important files and repeat a memory test at stock settings. Page exclusion is a temporary workaround. A critical error or failures across many pages call for hardware diagnosis.
+
+![Synthetic example of repeated WHEA events and Memtest86+ pages. The last page is outside current RAM and cannot be selected.](docs/pages.png)
+
+*Illustrative data only. Do not copy these addresses to your system.*
+
+## Quick start
+
+1. Open [Releases](https://github.com/BegemotX99/RAMScope/releases/latest) and download `RAMScope.exe` and `SHA256SUMS.txt`. Compare the output of `Get-FileHash .\RAMScope.exe -Algorithm SHA256` with the EXE entry. A matching hash checks the download against that release. The binary does not carry an Authenticode signature.
+2. Run the EXE as a regular user. It reads the last 30 days of the local System log by default. Select 7, 30, 90 days or the retained log. Each query stops after the newest 50,000 WHEA events and reports the limit if reached.
+3. Double-click a page number to inspect the source records and offsets. Open **Отчёт и экспорт** to review skipped events, memory details, timestamps and the last detailed Windows Memory Diagnostic result. Save a UTF-8 text copy if needed.
+4. If WHEA has no usable physical addresses, use a bootable memory test. RAMScope itself neither stresses RAM nor boots a test image. It has no driver, background service, telemetry or automatic restart.
+
+| Russian control | Meaning |
+| --- | --- |
+| Обновить WHEA | Re-read the selected period and clear the selection. Imported observations stay until removed. |
+| Импорт MemTest86 | Load an HTML or text report. Click the import status below the table to clear imported data. |
+| Ввести адреса | Enter physical byte addresses or choose PFNs. These are different units. |
+| Отчёт и экспорт | Open the detailed report and save as TXT. |
+| Проверить и исключить… | Request an elevated preview of selected exclusions. |
+| BCD и отмена | Read the current boot list and review undo if a matching snapshot exists. |
+| Отмена | Cancel without applying the proposed change. |
+
+## What counts as evidence
+
+| Input | Interpretation |
+| --- | --- |
+| ECC and WHEA | IDs 23 and 47 describe corrected memory events. IDs 22 and 46 are fatal. RAMScope checks the physical-address validity flag and the address mask when present. SMBIOS reports firmware information and cannot prove ECC is active. |
+| Other Windows records | IDs 1, 2, 48 and 49 need a supported CPER v2 memory section. A raw machine-check address alone cannot select a page. Simulated, informational and truncated records are excluded when identified. A Windows diagnostic count is shown as a count. |
+| Non-ECC RAM | Windows may never receive corrected memory addresses. Import an offline test from the same machine and memory layout. An empty WHEA report does not prove the RAM is healthy. |
+| PassMark MemTest86 | Accepts English `[Data Error]` lines containing Test, Address, Expected and Actual and standalone `badmemorylist` lines. Data errors from tests 1–5 and 7–12 can supply page candidates. Other tests are report-only. A summary with just lowest and highest addresses is insufficient. |
+| Memtest86+ | Select **Bad Pages** in the test's error reporting menu. Import text headed `Bad pages` or select manual **Номера страниц PFN**. Merged ranges can include healthy pages. Check each candidate independently. |
+
+The importer accepts HTML, HTM, TXT and LOG files up to 16 MiB. It treats them as text. Some reports include only the last errors. A repeated import of the same file contents is rejected during the current session. Separate reports can still describe the same event. Keep private reports local.
+
+Use hexadecimal values beginning with `0x`, separated by spaces. Manual PFN input also understands two dots between endpoints and accepts up to 256 values. For physical byte addresses RAMScope calculates `PFN = floor(address / 4096)`. It keeps distinct offsets in details. For a PFN it performs no further division. Never use application virtual addresses, Expected or Actual values as physical addresses.
+
+## Optional boot exclusion
+
+1. Check that each page recurs on the **current hardware configuration**. Moving DIMMs, changing firmware settings or replacing memory can change the address mapping. A PFN cannot identify a DIMM by itself. The tool cannot authenticate the origin of a report.
+2. Select only verified pages. The default selection is empty. RAMScope excludes the first 1 MiB from selection and checks that each whole page is in the current Windows physical RAM map. Unsupported map formats prevent writes. The tool limits one operation to 64 pages and the BCD list to 1,024 entries.
+3. Click **Проверить и исключить…**. The first prompt opens review. Windows may request administrator approval. Inspect **СЕЙЧАС** (current), **ДОБАВИТЬ** (add) and **ПОСЛЕ ИЗМЕНЕНИЯ** (result). Both acknowledgements and a final click on **Исключить страницы** are required.
+4. The shared `{badmemory}` object affects Windows boot. RAMScope merges existing PFNs, sets `badmemoryaccess` to `no` for **the entire list**, exports a backup before writing and checks the result again. An explicit override in `{current}`, an unexpected state or failed verification can prevent the operation. It never disables BitLocker or Secure Boot. Have your recovery key available when encryption is enabled.
+5. After a verified change restart Windows manually. Review BCD and retest. A saved entry alone does not establish that the running OS excluded the page. Firmware patrol scrubbing can still report errors. The automatic WHEA registry list is displayed separately and never changed.
+
+![Synthetic confirmation dialog showing the previous list, a proposed PFN and the resulting boot settings](docs/review.png)
+
+## Undo and recovery
+
+After hardware repair, open **BCD и отмена**, check the proposed rollback, confirm both acknowledgements and choose **Вернуть настройки**. Repeat for earlier changes in reverse order. Restart manually. Undo restores the two tracked values only when the current settings match the journal. It preserves pre-existing PFNs and distinguishes unset, yes and no.
+
+Each change saves a protected folder under `%ProgramFiles%\RamScope\Backups` with a UTC timestamp. `backup.bcd` is the full export. The first and second lines of `before-and-after.txt` hold the original and planned values in the form `access|PFNs`. An empty list means the list was absent. `default` means no explicit access value. Keep these files private.
+
+**If rollback cannot be confirmed, stop before restarting.** Review the two settings with an administrator. If Windows cannot start, use Windows Recovery Environment and the saved plan with a qualified technician. Avoid restoring a whole store over unrelated boot changes. A crash or power loss can interrupt multi-step BCD operations.
+
+## Build and test
+
+Use PowerShell on Windows x64 with .NET Framework 4.8 and a stable .NET SDK 8 or newer. The build uses the SDK's Roslyn compiler and local Framework assemblies. It downloads no NuGet packages.
+
+```powershell
+.\Build.ps1 -Test
+.\bin\TestRamScope.exe --screens .\bin\screens
+```
+
+The application is `bin\RamScope.exe`. Pass `--scan` to the test runner for an optional read-only local check. The automated suite simulates boot configuration changes, including rollback failures. It does not certify real boot behavior. See [AGENTS.md](AGENTS.md) for the source map and development safeguards.
+
+## References
+
+- Microsoft documents [WHEA memory fields](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_whea_memory_error_section), [record flags](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-whea_error_record_header_flags), [PFA lists](https://learn.microsoft.com/en-us/windows-hardware/drivers/whea/how-to-manage-the-pfa-memory-list) and [BCDEdit risks](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/bcdedit--set).
+- The importers follow the [PassMark report format](https://www.memtest86.com/Sample_MemTest86_Report.html), [test descriptions](https://www.memtest86.com/tech_individual-test-descr.html) and the [Memtest86+ Bad Pages output](https://github.com/memtest86plus/memtest86plus/blob/main/app/badram.c). RAMScope is independent of both projects and bundles neither tester.
