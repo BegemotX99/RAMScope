@@ -1,0 +1,26 @@
+name: Windows checks
+
+on:
+  push:
+    paths: ['src/**', 'tests/**', 'Build.ps1']
+  pull_request:
+    paths: ['src/**', 'tests/**', 'Build.ps1', '.github/workflows/checks.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile x64 and test with simulated BCD
+        shell: pwsh
+        run: ./Build.ps1 -Test
+      - name: Check form rendering in memory
+        shell: pwsh
+        run: ./bin/TestRamScope.exe --screens ./bin/screens
