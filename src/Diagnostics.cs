@@ -11,10 +11,17 @@ namespace RamScope {
         public ulong? Address;
         public ulong? Pfn;
         public bool Fatal, Listing, Imprecise;
-        public string Origin, Note, When;
+        // Render descriptions on demand so changing languages never re-reads a report or event log.
+        public string Origin, When, FileName;
+        public int ErrorNumber;
+        public bool ImportedList;
+        public Func<string> Description;
+        public string Source => Origin??T.Input;
+        public string Stamp => (FileName==null?"":FileName+" • ")+
+            (When??(ErrorNumber>0?T.ErrorNumber+ErrorNumber:ImportedList?T.List:T.Manual));
         public string Line {
-            get { return string.Join("  |  ", new[]{When, Origin, Address.HasValue ? Num.Hex(Address.Value) : "—",
-                Pfn.HasValue ? Num.Hex(Pfn.Value) : "—", Fatal ? "КРИТИЧНО  "+Note : Note}); }
+            get { return string.Join("  |  ", new[]{Stamp, Source, Address.HasValue ? Num.Hex(Address.Value) : "—",
+                Pfn.HasValue ? Num.Hex(Pfn.Value) : "—", (Fatal ? T.CriticalPrefix : "")+Description()}); }
         }
     }
     sealed class Page {
@@ -23,23 +30,29 @@ namespace RamScope {
         public bool InRam;
         public string Status {
             get {
-                if(!InRam) return "Вне карты ОЗУ";
-                if(Items.Any(x=>x.Fatal)) return "Критическая";
-                if(Items.Any(x=>x.Imprecise)) return "Проверить диапазон";
-                if(Items.All(x=>x.Listing)) return Items.Any(x=>x.Address.HasValue)?"Введено вручную":"Список PFN";
-                return Items.Count(x=>!x.Listing)>1 ? "Есть повторы" : "Перепроверить";
+                if(!InRam) return T.OutsideMap;
+                if(Items.Any(x=>x.Fatal)) return T.Critical;
+                if(Items.Any(x=>x.Imprecise)) return T.CheckRange;
+                if(Items.All(x=>x.Listing)) return Items.Any(x=>x.Address.HasValue)?T.ManualEntry:T.PageList;
+                return Items.Count(x=>!x.Listing)>1 ? T.Repeated : T.CheckAgain;
             }
         }
-        public string Sources { get { return string.Join(", ",Items.Select(i=>i.Origin).Distinct()); } }
+        public string Sources { get { return string.Join(", ",Items.Select(i=>i.Source).Distinct()); } }
         public string Sample { get {
             var first=Items.FirstOrDefault(x=>x.Address.HasValue);
-            return first==null ? "только PFN" : Num.Hex(first.Address.Value);
+            return first==null ? T.PfnOnly : Num.Hex(first.Address.Value);
         } }
         public int Count { get { return Items.Count(i=>!i.Listing); } }
     }
     sealed class Scan {
         public PhysicalMap Map;
-        public string Hardware, Pfa, Window, Error, Diagnostic;
+        public Func<string> HardwareText=()=>"", PfaText=()=>"", DiagnosticText=()=>T.NoTest;
+        public int Days;
+        public bool Limited;
+        public string LogError;
+        public string Hardware => HardwareText();
+        public string Error => Limited?T.LogLimit:LogError;
+        public string Window => Days==0?T.FullLog:Days+T.DayUnit;
         public ulong BadCount;
         public int Events, Other, Unknown, Skipped, Filtered;
         public readonly SortedDictionary<int,int> EventTypes=new SortedDictionary<int,int>();
@@ -54,46 +67,45 @@ namespace RamScope {
         public string Summary() {
             int fatal=Results.Count(f=>f.Fatal);
             int uncertain=Results.Count(f=>!f.Pfn.HasValue);
-            if (Error!=null) return "Журнал WHEA прочитан не полностью. "+Error;
-            if (fatal>0) return "Критических записей памяти — "+fatal+". Сохраните данные и проверьте оборудование.";
-            if (Map.Fault!=null) return "Блокировка недоступна. "+Map.Fault;
-            if (BadCount>0) return "Последняя диагностика Windows обнаружила проблемные страницы ("+BadCount+"). Подробности есть в отчёте.";
-            if (Skipped>0) return "Не удалось разобрать часть событий ("+Skipped+"). Результат неполный.";
-            if (Filtered>0 && Results.Count==0) return "Записи WHEA с недостоверными или тестовыми данными исключены. Подробности в отчёте.";
-            if (Results.Count==0) return "Адреса ошибок ОЗУ не найдены. Это не гарантирует исправность памяти.";
-            if (uncertain>0) return "Записей без точной страницы — "+uncertain+". Подробности есть в отчёте.";
-            if (Group().Length>8) return "Ошибки на многих страницах. Проверьте модули и настройки памяти до изменения BCD.";
-            return "Сверьте адреса с повторным тестом. Блокировка страницы не устраняет неисправность.";
+            if (Error!=null) return T.IncompleteLog+Error;
+            if (fatal>0) return T.CriticalCount+fatal+T.ProtectFiles;
+            if (Map.Fault!=null) return T.ExclusionUnavailable+Map.Fault;
+            if (BadCount>0) return T.WindowsBad+BadCount+T.WindowsDetails;
+            if (Skipped>0) return T.ParseCount+Skipped+T.Incomplete;
+            if (Filtered>0 && Results.Count==0) return T.FilteredRecords;
+            if (Results.Count==0) return T.NoErrors;
+            if (uncertain>0) return T.NoPageCount+uncertain+T.DetailsHint;
+            if (Group().Length>8) return T.ManyPages;
+            return T.Retest;
         }
         public string Report() {
             var s=new StringBuilder();
-            s.AppendLine("RamScope    /    Диагностика оперативной памяти").AppendLine(At.ToString("dd.MM.yyyy HH:mm:ss")+"    "+Hardware);
-            s.AppendLine("Период WHEA    "+Window).AppendLine(Summary()).AppendLine();
-            s.AppendLine("Всего WHEA    "+Events+"    Прочие    "+Other+"    Без распознанной секции памяти    "+Unknown+"    Ошибки разбора    "+Skipped);
-            if(Filtered>0) s.AppendLine("Тестовых, информационных или неполных записей CPER исключено    "+Filtered);
-            if(EventTypes.Count>0) s.AppendLine("Коды WHEA    "+string.Join("    ",EventTypes.Select(t=>"№ "+t.Key+" × "+t.Value)));
-            s.AppendLine("Типы 23 и 47 — исправленные ошибки памяти. 22 и 46 — фатальные. 48 и 49 проверяются по секции CPER.");
-            s.AppendLine("Записи без подтверждённого физического адреса не участвуют в выборе. Повтор не доказывает дефект модуля.");
-            s.AppendLine().AppendLine("Последний подробный тест Windows за всё время журнала").AppendLine(Diagnostic);
-            s.AppendLine("Счётчик ошибок теста не содержит адресов. Используйте для уточнения загрузочный тест.").AppendLine();
-            if (Map.Fault!=null) s.AppendLine("Карта ОЗУ недоступна. "+Map.Fault);
-            s.AppendLine(Pfa).AppendLine("Текущая карта ОЗУ    "+Map.Runs.Count+" диапазонов. Первые 1 МиБ исключены из выбора.");
+            s.AppendLine(T.ReportHeading).AppendLine(At.ToString("dd.MM.yyyy HH:mm:ss")+"    "+Hardware);
+            s.AppendLine(T.Period+Window).AppendLine(Summary()).AppendLine();
+            s.AppendLine(T.Total+Events+T.Others+Other+T.NoSection+Unknown+T.ParsingErrors+Skipped);
+            if(Filtered>0) s.AppendLine(T.ExcludedCount+Filtered);
+            if(EventTypes.Count>0) s.AppendLine(T.EventIds+string.Join("    ",EventTypes.Select(t=>"№ "+t.Key+" × "+t.Value)));
+            s.AppendLine(T.EventTypes);
+            s.AppendLine(T.EvidenceHint);
+            s.AppendLine().AppendLine(T.LastTest).AppendLine(DiagnosticText());
+            s.AppendLine(T.CountHint).AppendLine();
+            if (Map.Fault!=null) s.AppendLine(T.NoMap+Map.Fault);
+            s.AppendLine(PfaText()).AppendLine(T.RamMap+Map.Runs.Count+T.MapRangeHint);
             if (Imported.Length>0) s.AppendLine(Imported);
-            s.AppendLine().AppendLine("СТРАНИЦЫ    /    4096 байт");
-            if(!Results.Any(x=>x.Pfn.HasValue)) s.AppendLine("Нет подтверждённых номеров страниц.");
-            else s.AppendLine("PFN  |  Диапазон  |  Записи без строк списка PFN  |  Источники  |  Статус");
+            s.AppendLine().AppendLine(T.PagesHeading);
+            if(!Results.Any(x=>x.Pfn.HasValue)) s.AppendLine(T.NoPfns);
+            else s.AppendLine(T.PageColumns);
             foreach(var p in Group()) s.AppendLine(Num.Hex(p.Id)+"  |  "+Num.Hex(p.Id<<12)+" – "+Num.Hex((p.Id<<12)+4095)+"  |  "+p.Count+"  |  "+p.Sources+"  |  "+p.Status);
-            s.AppendLine().AppendLine("ЗАПИСИ ПАМЯТИ    /    Время или номер строки  |  Источник  |  Адрес  |  PFN  |  Причина");
-            if(Results.Count==0) s.AppendLine("Нет записей с результатами проверки памяти.");
+            s.AppendLine().AppendLine(T.RecordColumns);
+            if(Results.Count==0) s.AppendLine(T.NoRecords);
             foreach(var r in Results) s.AppendLine(r.Line);
-            return s.AppendLine().AppendLine("Адреса после замены или перестановки модулей могли измениться. Сопоставьте их с новым тестом до записи BCD.").ToString();
+            return s.AppendLine().AppendLine(T.MappingHint).ToString();
         }
     }
     static class Whea {
         const string Provider="Microsoft-Windows-WHEA-Logger";
         public static Scan Read(int days) {
-            var s=new Scan{Map=PhysicalMap.Read(),Pfa=PhysicalMap.Pfa(),Hardware=PhysicalMap.Hardware(),
-                Window=days==0?"Весь доступный журнал":days+" дн."};
+            var s=new Scan{Map=PhysicalMap.Read(),PfaText=PhysicalMap.Pfa(),HardwareText=PhysicalMap.Hardware(),Days=days};
             string filter="*[System[Provider[@Name='"+Provider+"']"+
                 (days==0?"":" and TimeCreated[timediff(@SystemTime) <= "+(days*86400000L).ToString(CultureInfo.InvariantCulture)+"]")+"]]";
             try {
@@ -101,7 +113,7 @@ namespace RamScope {
                     for (;;) {
                         using (var ev=reader.ReadEvent()) {
                             if (ev==null) break;
-                            if (s.Events>=50000) { s.Error="Показаны только 50 000 последних событий."; break; }
+                            if (s.Events>=50000) { s.Limited=true; break; }
                             s.Events++;
                             try {
                                 if(ev.ProviderName!=Provider) { s.Other++; continue; }
@@ -115,7 +127,7 @@ namespace RamScope {
                         }
                     }
                 }
-            } catch(Exception ex) { s.Error=ex.Message; }
+            } catch(Exception ex) { s.LogError=ex.Message; }
             ReadDiagnostic(s);
             return s;
         }
@@ -124,10 +136,10 @@ namespace RamScope {
             try {
                 using(var reader=new EventLogReader(new EventLogQuery("System",PathType.LogName,q){ReverseDirection=true}))
                 using(var record=reader.ReadEvent()) {
-                    if(record==null) { s.Diagnostic="Подробных записей нет.";return; }
+                    if(record==null) return;
                     DiagnosticResult(s,record.ToXml(),record.TimeCreated.ToString());
                 }
-            } catch (Exception e) { s.Diagnostic="Результаты недоступны. "+e.Message; }
+            } catch (Exception e) { string detail=e.Message; s.DiagnosticText=()=>T.TestUnavailable+detail; }
         }
         public static void DiagnosticResult(Scan s,string xml,string date) {
             var doc=XElement.Parse(xml);
@@ -137,7 +149,8 @@ namespace RamScope {
             ulong total;
             string n=field("NumBadPages");
             if(Num.Try(n,out total)) s.BadCount=total;
-            s.Diagnostic=date+"    Завершение    "+field("CompletionType")+"    Проверено страниц    "+field("NumPagesTested")+"    Проблемных    "+n;
+            string completion=field("CompletionType"), tested=field("NumPagesTested");
+            s.DiagnosticText=()=>date+T.Completion+completion+T.PagesTested+tested+T.BadPages+n;
         }
         public static void Parse(Scan s,int id,string stamp,string xml) {
             var root=XElement.Parse(xml);
@@ -172,7 +185,7 @@ namespace RamScope {
             if (id==48 || id==49) {
                 var mci=Number(fields,"MciAddr");
                 s.Results.Add(new Finding{Origin=label,When=stamp,Fatal=id==48,
-                    Note="MciAddr "+(mci.HasValue?Num.Hex(mci.Value):"—")+" без физического адреса CPER. Только для диагностики."});
+                    Description=()=>"MciAddr "+(mci.HasValue?Num.Hex(mci.Value):"—")+T.NoCper});
             } else s.Unknown++;
         }
         static ulong? Number(Dictionary<string,string> d,string name) {
@@ -182,18 +195,20 @@ namespace RamScope {
         static void AddMemory(Scan s,string name,string stamp,bool fatal,ulong? flags,ulong? addr,ulong? mask,ulong? type) {
             ulong f=flags??0;
             var r=new Finding{Origin=name,When=stamp,Fatal=fatal,Address=addr};
-            if ((f&2)==0 || !addr.HasValue) r.Note="Адрес не подтверждён ValidBits.";
-            else if (addr.Value<0x100000 || (addr.Value>>12)>Num.MaxPfn) r.Note="За пределами допустимых адресов.";
+            Func<string> reason;
+            if ((f&2)==0 || !addr.HasValue) reason=()=>T.InvalidBits;
+            else if (addr.Value<0x100000 || (addr.Value>>12)>Num.MaxPfn) reason=()=>T.AddressBounds;
             else if ((f&4)!=0 && (!mask.HasValue || (mask.Value&s.Map.RequiredMask)!=s.Map.RequiredMask))
-                r.Note="Маска не определяет одну страницу.";
+                reason=()=>T.UnclearMask;
             else if ((f&0x4000)!=0 && (!type.HasValue || type==1 || type>=7))
-                r.Note="Тип ошибки не подтверждает дефект ячейки.";
+                reason=()=>T.UnknownErrorType;
             else {
                 r.Pfn=addr.Value>>12;
-                r.Note=(fatal?"Фатальная ошибка":"Запись памяти")+" • "+((f&4)==0?"маска не указана":"маска "+Num.Hex(mask.Value));
+                reason=()=>(fatal?T.FatalError:T.MemoryRecord)+" • "+((f&4)==0?T.NoMask:T.Mask+Num.Hex(mask.Value));
             }
-            r.Note+=" • ValidBits "+(flags.HasValue?Num.Hex(f):"—");
-            if ((f&0x4000)!=0 && type.HasValue) r.Note+=" • ErrorType "+type.Value;
+            string suffix=" • ValidBits "+(flags.HasValue?Num.Hex(f):"—");
+            if ((f&0x4000)!=0 && type.HasValue) suffix+=" • ErrorType "+type.Value;
+            r.Description=()=>reason()+suffix;
             s.Results.Add(r);
         }
         // CPER v2, 128-byte header and 72-byte section descriptors. Only platform memory sections.

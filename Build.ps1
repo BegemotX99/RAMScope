@@ -11,7 +11,7 @@ $sourceRoot = Join-Path $PSScriptRoot 'src'
 $refs = @('mscorlib','System','System.Core','System.Xml','System.Xml.Linq','System.Drawing','System.Windows.Forms','System.Management')
 $flags = @('/noconfig','/nologo','/nostdlib+','/langversion:7.3','/platform:x64','/optimize+','/deterministic+','/utf8output','/codepage:65001','/warn:4','/warnaserror+')
 foreach ($r in $refs) { $flags += "/reference:$fx\$r.dll" }
-$files = @('Memory.cs','Diagnostics.cs','Import.cs','Boot.cs','Interface.cs','Review.cs','Program.cs') | ForEach-Object { Join-Path $sourceRoot $_ }
+$files = @('Language.cs','Strings.cs','Memory.cs','Diagnostics.cs','Import.cs','Boot.cs','Interface.cs','Review.cs','Program.cs') | ForEach-Object { Join-Path $sourceRoot $_ }
 & dotnet $csc @flags /target:winexe "/win32manifest:$sourceRoot\app.manifest" "/win32icon:$sourceRoot\RamScope.ico" "/out:$Destination\RamScope.exe" @files
 if ($LASTEXITCODE) { throw 'Build failed' }
 if ($Test) {

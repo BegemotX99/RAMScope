@@ -24,7 +24,7 @@ namespace RamScope {
         }
         public static ulong Parse(string text) {
             ulong value;
-            if (!Try(text, out value)) throw new FormatException("Неверный формат числа.");
+            if (!Try(text, out value)) throw new FormatException(T.InvalidNumber);
             return value;
         }
     }
@@ -37,7 +37,8 @@ namespace RamScope {
         [DllImport("kernel32.dll", SetLastError=true)]
         static extern bool GetPhysicallyInstalledSystemMemory(out ulong kb);
         public readonly List<Tuple<ulong,ulong>> Runs = new List<Tuple<ulong,ulong>>();
-        public string Fault;
+        public Func<string> FaultText;
+        public string Fault => FaultText?.Invoke();
         public bool Contains(ulong pfn) {
             if (Fault != null || pfn > Num.MaxPfn || pfn < 0x100 || Environment.SystemPageSize != 4096) return false;
             ulong start = pfn << 12;
@@ -55,17 +56,18 @@ namespace RamScope {
                 using(var key=Registry.LocalMachine.OpenSubKey(@"HARDWARE\RESOURCEMAP\System Resources\Physical Memory")) {
                     uint size=0, type;
                     if (key==null || RegQueryValueEx(key.Handle,".Translated",IntPtr.Zero,out type,null,ref size)!=0 ||
-                        type!=8 || size<36 || size>1048576) throw new Exception("Нет данных о диапазонах ОЗУ.");
+                        type!=8 || size<36 || size>1048576) return new PhysicalMap{FaultText=()=>T.RangesMissing};
                     var bytes = new byte[size];
                     if (RegQueryValueEx(key.Handle,".Translated",IntPtr.Zero,out type,bytes,ref size)!=0 ||
-                        type!=8 || size!=bytes.Length) throw new Exception("Не удалось получить карту памяти.");
+                        type!=8 || size!=bytes.Length) return new PhysicalMap{FaultText=()=>T.MapReadFailed};
                     return Decode(bytes);
                 }
-            } catch(Exception e) { return new PhysicalMap{Fault=e.Message}; }
+            } catch(FormatException) { return new PhysicalMap{FaultText=()=>T.MapFormat}; }
+            catch(Exception e) { string detail=e.Message; return new PhysicalMap{FaultText=()=>detail}; }
         }
         // x64 CM_RESOURCE_LIST. Descriptors are packed on four-byte boundaries.
         public static PhysicalMap Decode(byte[] b) {
-            var fail=new FormatException("Неизвестный формат карты физической памяти.");
+            var fail=new FormatException(T.MapFormat);
             var result=new PhysicalMap();
             if (b.Length<20 || BitConverter.ToUInt32(b,0)!=1) throw fail;
             uint count=BitConverter.ToUInt32(b,16);
@@ -93,9 +95,9 @@ namespace RamScope {
             return result;
         }
         // SMBIOS describes the reported capabilities of firmware, not the state of the memory controller.
-        public static string Hardware() {
+        public static Func<string> Hardware() {
             ulong kb;
-            string memory = GetPhysicallyInstalledSystemMemory(out kb) ? (kb/1048576.0).ToString("0.##")+" ГиБ" : "Объём неизвестен";
+            bool known=GetPhysicallyInstalledSystemMemory(out kb);
             var ecc = new List<byte>();
             int sticks=0;
             try {
@@ -116,22 +118,25 @@ namespace RamScope {
                     }
                 }
             } catch { ecc.Clear(); }
-            string mode="ECC неизвестно";
-            if (ecc.Count>0 && ecc.All(x=>x==5||x==6)) mode="ECC";
-            if (ecc.Count>0 && ecc.All(x=>x==3)) mode="без ECC";
-            return memory + (sticks>0 ? "    /    "+sticks+" DIMM" : "")+"    /    "+mode+" по SMBIOS";
+            bool hasEcc=ecc.Count>0 && ecc.All(x=>x==5||x==6);
+            bool noEcc=ecc.Count>0 && ecc.All(x=>x==3);
+            return ()=>{
+                string memory=known ? (kb/1048576.0).ToString("0.##")+T.GiB : T.UnknownSize;
+                string mode=hasEcc?"ECC":noEcc?T.NonEcc:T.UnknownEcc;
+                return memory+(sticks>0?"    /    "+sticks+" DIMM":"")+"    /    "+mode+T.Smbios;
+            };
         }
-        public static string Pfa() {
+        public static Func<string> Pfa() {
             try {
                 using(var key=Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\WHEA")) {
                     var raw=key==null ? null : key.GetValue("BadPages");
-                    if (raw==null) return "Запись WHEA\\BadPages отсутствует.";
+                    if (raw==null) return ()=>T.NoPfa;
                     var b=raw as byte[];
-                    if (b==null || b.Length%8!=0 || b.Length>65536) return "WHEA\\BadPages обнаружен, формат не распознан.";
-                    return "Автоматический список WHEA\\BadPages (значения 64 бит, только чтение)  "+
-                        Num.List(Enumerable.Range(0,b.Length/8).Select(i=>BitConverter.ToUInt64(b,i*8)));
+                    if (b==null || b.Length%8!=0 || b.Length>65536) return ()=>T.PfaFormat;
+                    string pages=Num.List(Enumerable.Range(0,b.Length/8).Select(i=>BitConverter.ToUInt64(b,i*8)));
+                    return ()=>T.PfaList+pages;
                 }
-            } catch(Exception e) { return "WHEA\\BadPages недоступен. "+e.Message; }
+            } catch(Exception e) { string detail=e.Message; return ()=>T.PfaUnavailable+detail; }
         }
     }
 }

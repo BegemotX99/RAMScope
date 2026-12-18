@@ -16,23 +16,23 @@ namespace RamScope {
         public State(IEnumerable<ulong> pages,bool? access) {
             Pages=pages.OrderBy(x=>x).ToArray();
             if(Pages.Length>1024 || Pages.Any(p=>p==0 || p>Num.MaxPfn) || Pages.Distinct().Count()!=Pages.Length)
-                throw new InvalidOperationException("Нестандартный или слишком большой список BCD. Изменения запрещены.");
+                throw new InvalidOperationException(T.BcdInvalid);
             Allow=access;
         }
         public string Code { get { return (Allow==null?"default":Allow.Value?"yes":"no")+"|"+Num.List(Pages); } }
         public bool Same(State other) { return Allow==other.Allow && Pages.SequenceEqual(other.Pages); }
         public static State Load(string line) {
             var a=line.Split('|');
-            if(a.Length!=2 || (a[0]!="default" && a[0]!="no" && a[0]!="yes")) throw new FormatException("Неизвестная запись BCD.");
+            if(a.Length!=2 || (a[0]!="default" && a[0]!="no" && a[0]!="yes")) throw new FormatException(T.BcdUnknown);
             return new State(a[1].Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries).Select(Num.Parse),a[0]=="default"?(bool?)null:a[0]=="yes");
         }
-        public string Display { get { return "badmemoryaccess = "+(Allow==null?"по умолчанию":Allow.Value?"yes":"no")+
-            "\r\nbadmemorylist = "+(Pages.Length==0?"нет записей":Num.List(Pages)); } }
+        public string Display { get { return "badmemoryaccess = "+(Allow==null?T.DefaultSetting:Allow.Value?"yes":"no")+
+            "\r\nbadmemorylist = "+(Pages.Length==0?T.NoEntries:Num.List(Pages)); } }
         public State Merge(ulong[] chosen, PhysicalMap map) {
             if(chosen.Length==0 || chosen.Length>64 || chosen.Distinct().Count()!=chosen.Length || chosen.Any(x=>!map.Contains(x)))
-                throw new InvalidOperationException("Выберите от 1 до 64 страниц из текущей карты ОЗУ.");
+                throw new InvalidOperationException(T.ChoosePages);
             var next=new State(Pages.Union(chosen),false);
-            if(next.Pages.Length==Pages.Length) throw new InvalidOperationException("Все выбранные страницы уже перечислены в BCD.");
+            if(next.Pages.Length==Pages.Length) throw new InvalidOperationException(T.AlreadyListed);
             return next;
         }
     }
@@ -47,7 +47,7 @@ namespace RamScope {
             get { using(var user=WindowsIdentity.GetCurrent()) return new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator); }
         }
         static string Run(string args) {
-            if(!Admin) throw new UnauthorizedAccessException("Нужны права администратора.");
+            if(!Admin) throw new UnauthorizedAccessException(T.AdminRequired);
             var start=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"bcdedit.exe"),args) {
                 UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Environment.SystemDirectory,
                 RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage),
@@ -63,7 +63,7 @@ namespace RamScope {
             }
         }
         public State Read() {
-            if (!Admin) throw new UnauthorizedAccessException("Для чтения BCD нужны права администратора.");
+            if (!Admin) throw new UnauthorizedAccessException(T.ReadAdmin);
             var scope=new ManagementScope(@"\\.\root\WMI",new ConnectionOptions{EnablePrivileges=true,Impersonation=ImpersonationLevel.Impersonate});
             var path=new ManagementPath("BcdObject.Id=\""+BadId+"\",StoreFilePath=\"\"");
             var pages=new List<ulong>();
@@ -71,12 +71,12 @@ namespace RamScope {
             using(var bad=new ManagementObject(scope,path,null))
             using(var res=bad.InvokeMethod("EnumerateElements",null,null)) {
                 if(res==null || !(res["ReturnValue"] is bool) || !(bool)res["ReturnValue"])
-                    throw new InvalidOperationException("Служба WMI не вернула параметры BCD.");
+                    throw new InvalidOperationException(T.WmiUnavailable);
                 var elements=(ManagementBaseObject[])res["Elements"];
                 if(elements!=null) foreach(var e in elements) {
                     if((uint)e["Type"]==0x1700000a) {
                         Array values=(Array)e["Integers"];
-                        if(values==null || values.Length==0) throw new FormatException("Пустой элемент BCD.");
+                        if(values==null || values.Length==0) throw new FormatException(T.EmptyElement);
                         foreach(object value in values) {
                             string number=value as string;
                             pages.Add(number==null ? Convert.ToUInt64(value) : Num.Parse(number));
@@ -91,7 +91,7 @@ namespace RamScope {
         }
         public static void VerifyText(State saved,string output) {
             const RegexOptions rx=RegexOptions.IgnoreCase|RegexOptions.CultureInvariant;
-            var mismatch=new InvalidOperationException("Показания BCDEdit и WMI не совпали. Запись запрещена.");
+            var mismatch=new InvalidOperationException(T.BcdMismatch);
             if(output.IndexOf("{badmemory}",StringComparison.OrdinalIgnoreCase)<0) throw mismatch;
             var ids=new List<ulong>();
             bool list=false,inList=false,access=false;
@@ -128,7 +128,7 @@ namespace RamScope {
         }
         public static void CheckOverrides() {
             if (Regex.IsMatch(Run("/enum {current}"),@"\bbadmemory(?:access|list)\b",RegexOptions.IgnoreCase))
-                throw new InvalidOperationException("В {current} заданы отдельные настройки памяти. Сначала проверьте их вручную.");
+                throw new InvalidOperationException(T.CurrentOverride);
         }
         public void SetPages(ulong[] pages) {
             Run(pages.Length==0 ? "/deletevalue {badmemory} badmemorylist" : "/set {badmemory} badmemorylist "+Num.List(pages));
@@ -138,19 +138,19 @@ namespace RamScope {
         }
         public static void Export(string path) {
             Run("/export \""+path+"\"");
-            if(!File.Exists(path) || new FileInfo(path).Length<4096) throw new IOException("Резервную копию BCD проверить не удалось.");
+            if(!File.Exists(path) || new FileInfo(path).Length<4096) throw new IOException(T.BackupInvalid);
         }
     }
     static class Change {
         // For a failed write, roll back only a known intermediate state, never an unrelated edit.
         public static void Apply(IStore b, State old, State next,Action finishJournal=null) {
-            if(!old.Same(b.Read())) throw new InvalidOperationException("BCD изменён после просмотра. Обновите данные.");
+            if(!old.Same(b.Read())) throw new InvalidOperationException(T.ChangedSincePreview);
             var middle=new State(next.Pages,old.Allow);
             try {
                 if(!old.Pages.SequenceEqual(next.Pages)) b.SetPages(next.Pages);
-                if(!b.Read().Same(middle)) throw new InvalidOperationException("Список PFN не совпал с планом.");
+                if(!b.Read().Same(middle)) throw new InvalidOperationException(T.ListMismatch);
                 if(old.Allow!=next.Allow) b.SetAccess(next.Allow);
-                if(!b.Read().Same(next)) throw new InvalidOperationException("Контрольное чтение BCD не совпало с планом.");
+                if(!b.Read().Same(next)) throw new InvalidOperationException(T.VerificationFailed);
                 // Publishing the undo marker is part of the change. Roll back if the atomic rename fails.
                 if(finishJournal!=null) finishJournal();
             } catch(Exception ex) {
@@ -158,11 +158,11 @@ namespace RamScope {
                     var cur=b.Read();
                     if(cur.Same(next) && old.Allow!=next.Allow) { b.SetAccess(old.Allow); cur=b.Read(); }
                     if(cur.Same(middle) && !cur.Same(old)) b.SetPages(old.Pages);
-                    if(!b.Read().Same(old)) throw new InvalidOperationException("Обнаружено другое состояние BCD.");
+                    if(!b.Read().Same(old)) throw new InvalidOperationException(T.UnexpectedState);
                 } catch(Exception rollback) {
-                    throw new InvalidOperationException(ex.Message+"\r\nОткат не подтверждён. Проверьте BCD до перезагрузки. "+rollback.Message);
+                    throw new InvalidOperationException(ex.Message+T.RollbackFailed+rollback.Message);
                 }
-                throw new InvalidOperationException(ex.Message+"\r\nПроверено, исходное состояние сохранено.");
+                throw new InvalidOperationException(ex.Message+T.OriginalVerified);
             }
         }
     }
@@ -172,18 +172,18 @@ namespace RamScope {
         public bool Prepared;
         public string FileName { get { return Path.Combine(Folder,Prepared?"pending-add.txt":"active.txt"); } }
         public static Record Parse(string folder,string[] lines) {
-            if(lines.Length!=2) throw new FormatException("Журнал изменений повреждён.");
+            if(lines.Length!=2) throw new FormatException(T.JournalInvalid);
             var r=new Record{Before=State.Load(lines[0]),After=State.Load(lines[1]),Folder=folder};
             if(r.After.Allow!=false || r.Before.Pages.Except(r.After.Pages).Any() || r.After.Pages.Except(r.Before.Pages).Any(p=>p<0x100) ||
                 r.After.Pages.Length<=r.Before.Pages.Length || r.After.Pages.Length-r.Before.Pages.Length>64)
-                throw new FormatException("Журнал содержит неизвестное изменение.");
+                throw new FormatException(T.UnknownChange);
             return r;
         }
     }
     static class History {
         public static string Root { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"RamScope","Backups"); } }
         static void Check(string folder) {
-            if((File.GetAttributes(folder)&FileAttributes.ReparsePoint)!=0) throw new IOException("Каталог-ссылка недопустим для резервных копий.");
+            if((File.GetAttributes(folder)&FileAttributes.ReparsePoint)!=0) throw new IOException(T.LinkedFolder);
         }
         public static Record Latest(State current) {
             if(!Directory.Exists(Root)) return null;
@@ -194,7 +194,7 @@ namespace RamScope {
                 string path=Path.Combine(folder,prepared?"pending-add.txt":"active.txt");
                 if(!File.Exists(path)) continue;
                 Check(path);
-                if(new FileInfo(path).Length>65536) throw new FormatException("Журнал изменений слишком велик.");
+                if(new FileInfo(path).Length>65536) throw new FormatException(T.JournalSize);
                 var entry=Record.Parse(folder,File.ReadAllLines(path));
                 entry.Prepared=prepared;
                 if(prepared && current.Same(entry.Before)) continue;
@@ -209,14 +209,14 @@ namespace RamScope {
             Directory.CreateDirectory(Root); Check(Root);
             using(var gate=new FileStream(Path.Combine(Root,"lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
                 var store=new BootStore();
-                if (!store.Read().Same(old)) throw new InvalidOperationException("Настройки изменились. Повторите проверку.");
+                if (!store.Read().Same(old)) throw new InvalidOperationException(T.SettingsChanged);
                 BootStore.CheckOverrides();
                 if(undo==null) {
-                    if(!old.Merge(next.Pages.Except(old.Pages).ToArray(),PhysicalMap.Read()).Same(next)) throw new Exception("Недопустимый план.");
+                    if(!old.Merge(next.Pages.Except(old.Pages).ToArray(),PhysicalMap.Read()).Same(next)) throw new Exception(T.InvalidPlan);
                 } else {
                     Record latest=Latest(old);
                     if(latest==null || latest.Folder!=undo.Folder || !latest.Before.Same(next) || !latest.After.Same(old))
-                        throw new Exception("BCD или журнал изменился. Отмена остановлена.");
+                        throw new Exception(T.UndoConflict);
                 }
                 string folder=Path.Combine(Root,DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fffffff")+"-"+Guid.NewGuid().ToString("N").Substring(0,8));
                 var acl=new DirectorySecurity();
@@ -232,7 +232,7 @@ namespace RamScope {
                 if(undo==null) {
                     File.Copy(pending,staging);
                     var check=Record.Parse(folder,File.ReadAllLines(staging));
-                    if(!check.Before.Same(old) || !check.After.Same(next)) throw new IOException("Не удалось проверить журнал отмены.");
+                    if(!check.Before.Same(old) || !check.After.Same(next)) throw new IOException(T.JournalVerification);
                 }
                 try {
                     Change.Apply(store,old,next,()=>{
@@ -240,7 +240,7 @@ namespace RamScope {
                         else File.Move(undo.FileName,Path.Combine(undo.Folder,"restored.txt"));
                     });
                 } catch(Exception e) {
-                    throw new InvalidOperationException("Копия BCD и план сохранены в "+folder+"\r\n"+e.Message+"\r\nЕсли запись прервалась, сверьте оба параметра с первой строкой before-and-after.txt.");
+                    throw new InvalidOperationException(T.BackupSaved+folder+"\r\n"+e.Message+T.RecoveryTip);
                 }
                 return folder;
             }

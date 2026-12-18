@@ -24,7 +24,7 @@ namespace RamScope {
             map.Runs.Add(Tuple.Create(0x100000000UL,0x2000000000UL));
             return map;
         }
-        static Scan Example() {return new Scan{Map=Map(),Window="30 дней",Hardware="32 ГиБ    /    2 DIMM    /    ECC по SMBIOS",At=new DateTime(2026,10,10,14,30,00)};}
+        static Scan Example() {return new Scan{Map=Map(),Days=30,HardwareText=()=>"32"+T.GiB+"    /    2 DIMM    /    ECC"+T.Smbios,At=new DateTime(2026,10,10,14,30,00)};}
         static string Xml(string a,string bits="0x2",string m="0x0",string t="0") {
             return "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><EventData><Data Name='PhysicalAddress'>"+a+
                 "</Data><Data Name='ValidBits'>"+bits+"</Data><Data Name='PhysicalAddressMask'>"+m+"</Data><Data Name='ErrorType'>"+t+"</Data></EventData></Event>";
@@ -171,12 +171,76 @@ namespace RamScope {
                 f.Controls.AddRange(controls);
             }
         }
+        static void Languages() {
+            Check(!string.IsNullOrWhiteSpace(Language.WindowsLanguage()),"Windows display language query");
+            Language.Select(LanguageMode.Auto,"ru-RU");
+            Check(Language.Russian && Language.Code=="ru","Russian Windows display language");
+            Language.Select(LanguageMode.Auto,"ru");
+            Check(Language.Russian,"neutral Russian display language");
+            Language.Select(LanguageMode.Auto,"en-AU");
+            Check(!Language.Russian,"English Windows display language");
+            Language.Select(LanguageMode.Auto,"fr-FR");
+            Check(!Language.Russian,"fallback to English");
+            Language.Select(LanguageMode.English,"ru");
+            Check(!Language.Russian && Language.Mode==LanguageMode.English,"force English on Russian Windows");
+            var path=Path.Combine(Path.GetTempPath(),"ramscope-"+Guid.NewGuid().ToString("N")+".txt");
+            try {
+                Check(Language.ReadPreference(path)==LanguageMode.Auto && !File.Exists(path),"first launch creates no preference");
+                foreach(var mode in new[]{LanguageMode.Russian,LanguageMode.English,LanguageMode.Auto}) {
+                    Check(Language.SavePreference(mode,path) && Language.ReadPreference(path)==mode,"persist "+mode);
+                }
+                File.WriteAllText(path,"xx");
+                Check(Language.ReadPreference(path)==LanguageMode.Auto,"ignore invalid language");
+                File.WriteAllText(path,new string('a',80));
+                Check(Language.ReadPreference(path)==LanguageMode.Auto,"ignore oversized preference");
+                Check(!Language.SavePreference(LanguageMode.Russian,null),"graceful persistence failure");
+            } finally { if(File.Exists(path)) File.Delete(path); }
+            var s=Example();
+            Log(s,47,Xml("0x1ACDEF000"));
+            Log(s,47,Xml("0x1ACDEF000","0"));
+            s.Results.AddRange(Import.Input("0x1200110",false));
+            s.Results.AddRange(Import.Parse("[Data Error] Test: 1, CPU: 0, Address: 1200110, Expected: 001, Actual: 002"));
+            s.Results.AddRange(Import.Parse("Bad Pages\n0x4001..0x4002"));
+            Whea.DiagnosticResult(s,"<Event><EventData><Data Name='NumBadPages'>0</Data></EventData></Event>","test");
+            var en=s.Report();
+            Check(en.Contains("Memory diagnostics") && en.Contains("Test 1") && en.Contains("Manual") &&
+                !en.Any(c=>c>='\u0400' && c<='\u04ff'),"English report includes native and imported evidence");
+            var settings=new State(new ulong[]{0x101,0x202},null);
+            string code=settings.Code;
+            Language.Select(LanguageMode.Russian,"en");
+            var ru=s.Report();
+            Check(ru.Contains("Диагностика оперативной памяти") && ru.Contains("Тест 1") && ru.Contains("Вручную") &&
+                !ru.Contains("Memory diagnostics") && ru.Contains("0x1ACDEF000"),"switch report language without a new scan");
+            Check(settings.Code==code && State.Load(code).Same(settings),"journal is language invariant");
+            Check(Language.ReviewArguments(null)=="--lang=ru --manage","management uses the selected language");
+            string[] args=Language.ReviewArguments(new ulong[]{0x101,0x202}).Split(' ');
+            Language.Select(LanguageMode.English,"en");
+            var rest=Language.Initialize(args);
+            Check(Language.Russian && string.Join(" ",rest)=="--review 0x101 0x202","elevated review receives language and unmodified PFNs");
+            Throws(()=>Language.Initialize(new[]{"--lang=fr","--manage"}),"reject unknown language in helper");
+            Throws(()=>Language.Initialize(new[]{"--lang=en","--other"}),"reject unexpected helper");
+            var strings=typeof(T).GetProperties(BindingFlags.Public|BindingFlags.Static);
+            foreach(var mode in new[]{LanguageMode.English,LanguageMode.Russian}) {
+                Language.Select(mode,null);
+                Check(strings.Length>=210 && strings.All(p=>!string.IsNullOrWhiteSpace((string)p.GetValue(null))),"nonempty UI catalog "+mode);
+                if(!Language.Russian) Check(s.Report()==en,"English report roundtrip");
+            }
+            Language.Select(LanguageMode.Auto,Language.WindowsLanguage());
+        }
         static void Screens(string dir) {
+            foreach(var mode in new[]{LanguageMode.English,LanguageMode.Russian}) {
+                Language.Select(mode,null);
+                RenderScreens(Path.Combine(dir,Language.Code));
+            }
+            Language.Select(LanguageMode.Auto,Language.WindowsLanguage());
+        }
+        static void RenderScreens(string dir) {
             Directory.CreateDirectory(dir);
             var s=Example();
             using(var f=new MainWindow()) {
+                f.SettingsFile=Path.Combine(dir,"language-test.txt");
                 f.ShowScan(s); Picture(f,dir,"empty");
-                Check(f.Controls.OfType<Button>().Any(x=>x.Text.StartsWith("30 дней")),"initial scan period");
+                Check(f.Controls.OfType<Button>().Any(x=>x.Text.StartsWith(T.LabelForDays(30))),"initial scan period");
                 Log(s,47,Xml("0x1ACDEF000"));Log(s,47,Xml("0x1ACDEF480"));
                 Log(s,47,Xml("0x78900000")); Log(s,17,Xml("0"));
                 s.Results.AddRange(Import.Input("0x4001..0x4002 0xD0000",true));
@@ -185,13 +249,32 @@ namespace RamScope {
                 Check(grid.Rows[grid.Rows.Count-1].Cells[0].ReadOnly,"non-RAM row unavailable");
                 grid.Rows[0].Cells[0].Value=true;
                 Picture(f,dir,"sample");
-                Check(f.Controls.OfType<Panel>().SelectMany(p=>p.Controls.OfType<Button>()).Any(x=>x.Text.StartsWith("Проверить") && x.Enabled),"selection enables review");
+                Check(f.Controls.OfType<Panel>().SelectMany(p=>p.Controls.OfType<Button>()).Any(x=>x.Text==T.Review && x.Enabled),"selection enables review");
+                var start=Language.Mode;
+                f.Add(Import.Input("0x1ACDEF800",false),null);
+                grid.Rows[0].Cells[0].Value=true;
+                var report=s.Report();
+                var other=Language.Russian?LanguageMode.English:LanguageMode.Russian;
+                f.SwitchLanguage(other);
+                Check(f.Text==T.MainTitle && grid.Columns[1].HeaderText==T.PfnHeading && s.Report().Contains(T.ManualSource),"live UI and source labels translated");
+                Check(Equals(grid.Rows[0].Cells[0].Value,true) && s.Report().Contains("0x1ACDEF800") &&
+                    Language.ReadPreference(f.SettingsFile)==other,"live switch keeps checks and manual imports");
+                f.SwitchLanguage(start);
+                Check(s.Report()==report && Equals(grid.Rows[0].Cells[0].Value,true),"switching back preserves original observations");
+                f.SwitchLanguage(LanguageMode.Auto);
+                Check(Language.ReadPreference(f.SettingsFile)==LanguageMode.Auto &&
+                    Language.Russian==Language.WindowsLanguage().Equals("ru",StringComparison.OrdinalIgnoreCase),"automatic mode restores Windows language");
+                f.SwitchLanguage(start);
+                using(var prompt=Ui.Preview(new ulong[]{0x1ACDEF})) {
+                    Check(prompt.ActiveControl!=null && prompt.ActiveControl.Text==T.Cancel,"confirmation defaults to cancel");
+                    Picture(prompt,dir,"confirm");
+                }
             }
             var old=new State(new ulong[]{0x101},null);
             using(var f=new Review(old,old.Merge(new ulong[]{0x1ACDEF},Map()),null,"")) {
                 Picture(f,dir,"preview");
                 var check=f.Controls.OfType<CheckBox>().ToArray();
-                var ok=f.Controls.OfType<Button>().Single(b=>b.Text.StartsWith("Исключить"));
+                var ok=f.Controls.OfType<Button>().Single(b=>b.Text==T.Exclude);
                 Check(!ok.Enabled,"write disabled by default");
                 check[0].Checked=true;Check(!ok.Enabled,"one acknowledgement insufficient");
                 check[1].Checked=true;Check(ok.Enabled,"review ready after both checks");
@@ -200,7 +283,7 @@ namespace RamScope {
         }
         [STAThread] public static int Main(string[] args) {
             try {
-                Logs(); Imports(); Boot();
+                Logs(); Imports(); Boot(); Languages();
                 if(args.Contains("--scan")) {
                     var s=Whea.Read(30);Console.WriteLine(s.Summary());Console.WriteLine("Events "+s.Events+"  |  memory "+s.Results.Count+"  |  runs "+s.Map.Runs.Count);
                     Check(s.Error==null && s.Map.Fault==null,"read-only live smoke");

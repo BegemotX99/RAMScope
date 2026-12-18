@@ -7,8 +7,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyTitle("RamScope")]
 [assembly: AssemblyProduct("RamScope")]
 [assembly: AssemblyDescription("WHEA and MemTest86 memory page report for Windows")]
-[assembly: AssemblyInformationalVersion("1.1.0")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.2.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 
 namespace RamScope {
     static class Program {
@@ -21,16 +21,17 @@ namespace RamScope {
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             Application.ThreadException+=(s,e)=>Ui.Error(e.Exception);
             try {
+                args=Language.Initialize(args);
                 if (args.Length==0) { Application.Run(new MainWindow()); return 0; }
-                if (!BootStore.Admin) throw new UnauthorizedAccessException("Откройте проверку BCD из основного окна.");
+                if (!BootStore.Admin) throw new UnauthorizedAccessException(T.UseMain);
                 if(args.Length==1 && args[0]=="--manage") return Review.Open(null);
                 if(args.Length>=2 && args.Length<=65 && args[0]=="--review") {
                     if(args.Skip(1).Any(x=>!x.StartsWith("0x",StringComparison.OrdinalIgnoreCase)))
-                        throw new ArgumentException("Ожидаются шестнадцатеричные PFN.");
+                        throw new ArgumentException(T.HexRequired);
                     ulong[] list=args.Skip(1).Select(Num.Parse).Distinct().ToArray();
                     return Review.Open(list);
                 }
-                throw new ArgumentException("Запустите RamScope без аргументов.");
+                throw new ArgumentException(T.NoArguments);
             } catch(Exception e) { Ui.Error(e); return 2; }
         }
     }

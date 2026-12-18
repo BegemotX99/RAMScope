@@ -17,38 +17,38 @@ namespace RamScope {
         static readonly Regex List=Rx(@"(?m)^[ \t]*bcdedit(?:\.exe)?[ \t]+/set[ \t]+(?:\{badmemory\}|""\{badmemory\}"")[ \t]+badmemorylist[ \t]+(?<numbers>0x[0-9a-f]{1,16}(?:[ \t]+0x[0-9a-f]{1,16})*)[ \t]*\r?$");
         static readonly Regex Single=Rx(@"^(0x[0-9a-f]{1,16})(?:\.\.(0x[0-9a-f]{1,16}))?$");
         public static List<Finding> Input(string text,bool pfn) {
-            if (text.Length>65536) throw new FormatException("Слишком длинный список.");
+            if (text.Length>65536) throw new FormatException(T.TooLong);
             var list=new List<Finding>();
             foreach(string word in Regex.Split(text.Trim(),@"[\s,;]+")) {
                 var m=Single.Match(word);
-                if(!m.Success || (!pfn && m.Groups[2].Success)) throw new FormatException("Укажите значения в формате 0x… через пробел. Диапазоны допустимы только в режиме PFN.");
+                if(!m.Success || (!pfn && m.Groups[2].Success)) throw new FormatException(T.HexInput);
                 ulong a=Num.Parse(m.Groups[1].Value),b=m.Groups[2].Success?Num.Parse(m.Groups[2].Value):a;
                 if (a>b || (pfn ? b : b>>12)>Num.MaxPfn || a==0 || b-a>255 || list.Count+(int)(b-a)+1>256)
-                    throw new FormatException("Проверьте границы. Допускается до 256 значений без нулевого адреса.");
-                for(ulong n=a;n<=b;n++) list.Add(new Finding{Origin=pfn?"Bad Pages":"Ввод",When="Вручную",
+                    throw new FormatException(T.InputBounds);
+                for(ulong n=a;n<=b;n++) list.Add(new Finding{Origin=pfn?"Bad Pages":null,
                     Pfn=pfn?n:n>>12,Address=pfn?(ulong?)null:n, Listing=true,Imprecise=a!=b,
-                    Note=a!=b?"Диапазон Memtest86+ может включать исправные страницы.":pfn?"Номер страницы из теста.":"Физический адрес из теста."});
+                    Description=()=>a!=b?T.RangeCaution:pfn?T.TestPfn:T.TestAddress});
             }
             return list.GroupBy(x=>pfn?x.Pfn:x.Address).Select(x=>x.OrderByDescending(i=>i.Imprecise).First()).ToList();
         }
         public static List<Finding> FileData(string file,out string fingerprint) {
             using(var stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read)) {
-                if (stream.Length>16*1024*1024) throw new FormatException("Размер отчёта превышает 16 МиБ.");
+                if (stream.Length>16*1024*1024) throw new FormatException(T.FileLimit);
                 using(var sha=SHA256.Create()) fingerprint=BitConverter.ToString(sha.ComputeHash(stream));
                 stream.Position=0;
                 using(var reader=new StreamReader(stream,Encoding.UTF8,true)) {
                     var items=Parse(reader.ReadToEnd());
-                    foreach(var item in items) item.When=Path.GetFileName(file)+" • "+item.When;
+                    foreach(var item in items) item.FileName=Path.GetFileName(file);
                     return items;
                 }
             }
         }
         public static List<Finding> Parse(string text) {
-            if(text.Length>16*1024*1024) throw new FormatException("Слишком большой отчёт.");
+            if(text.Length>16*1024*1024) throw new FormatException(T.ReportTooLarge);
             text=text.Replace("\r\n","\n").Replace('\r','\n');
             if(text.IndexOf('<')>=0) {
                 text=Rx(@"(?s)<!--.*?-->|<(script|style)\b[^>]*>.*?</\1\s*>").Replace(text," ");
-                if(Rx(@"<(?:script|style)\b|<!--").IsMatch(text)) throw new FormatException("Незакрытый фрагмент HTML. Проверьте исходный файл.");
+                if(Rx(@"<(?:script|style)\b|<!--").IsMatch(text)) throw new FormatException(T.IncompleteHtml);
                 text=Rx(@"</?(?:tr|li|p|br|div|pre|code|td)\b[^>]*>").Replace(text,"\n");
                 text=WebUtility.HtmlDecode(Rx(@"<[^>]{1,8192}>").Replace(text," "));
             }
@@ -58,7 +58,7 @@ namespace RamScope {
             int matched=0;
             bool ambiguous=false;
             foreach(Match m in Data.Matches(text)) {
-                if(list.Count>=20000) throw new FormatException("Более 20 000 результатов. Разделите журнал.");
+                if(list.Count>=20000) throw new FormatException(T.ResultLimit);
                 int t=int.Parse(m.Groups["test"].Value);
                 matched++;
                 if(!SafeTest(t)) ambiguous=true;
@@ -67,18 +67,19 @@ namespace RamScope {
                     !Num.Try(m.Groups["got"].Value,out got,true) || exp==got) {ambiguous=true;continue;}
                 bool ok=SafeTest(t) && addr>=0x100000 && (addr>>12)<=Num.MaxPfn;
                 if(ok) trusted.Add(addr>>12); else ambiguous=true;
-                list.Add(new Finding{Origin="MemTest86",When="Ошибка "+(list.Count+1),Address=addr,Pfn=ok?(ulong?)(addr>>12):null,
-                    Note="Тест "+t+" • "+Num.Hex(exp)+" ≠ "+Num.Hex(got)+(ok?"":" • Без точной локализации, только отчёт.")});
+                list.Add(new Finding{Origin="MemTest86",ErrorNumber=list.Count+1,Address=addr,Pfn=ok?(ulong?)(addr>>12):null,
+                    Description=()=>T.TestNumber+t+" • "+Num.Hex(exp)+" ≠ "+Num.Hex(got)+(ok?"":T.ReportOnly)});
             }
             if(Rx(@"\[Data Error\]").Matches(text).Count!=matched) ambiguous=true;
             foreach(Match m in List.Matches(text)) {
                 var pages=Input(m.Groups["numbers"].Value,true);
-                if (list.Count+pages.Count>20500) throw new FormatException("Слишком длинный список PFN.");
+                if (list.Count+pages.Count>20500) throw new FormatException(T.PfnLimit);
                 foreach(var entry in pages) {
-                    entry.Origin="MemTest86 PFN"; entry.When="Список";
-                    entry.Note="PFN из badmemorylist в отчёте. Возможна неполная выборка ошибок.";
+                    entry.Origin="MemTest86 PFN"; entry.ImportedList=true;
+                    entry.Description=()=>T.PfnFromReport;
                     if(ambiguous && !trusted.Contains(entry.Pfn.Value)) {
-                        entry.Note="Только отчёт. PFN "+Num.Hex(entry.Pfn.Value)+" не подтверждён точным тестом.";
+                        string unconfirmed=Num.Hex(entry.Pfn.Value);
+                        entry.Description=()=>T.UnconfirmedPage+unconfirmed+T.UnconfirmedReason;
                         entry.Pfn=null;
                     }
                     list.Add(entry);
@@ -88,10 +89,10 @@ namespace RamScope {
                 var pages=Rx(@"(?im)^\s*Bad pages(?:\s*\([^\r\n]*\))?\s*:?\s*(?:-{2,}\s*)?(?<pages>0x[0-9a-f]+(?:\.\.0x[0-9a-f]+)?(?:[\s,]+0x[0-9a-f]+(?:\.\.0x[0-9a-f]+)?)*)\s*$").Match(text);
                 if(pages.Success && !ambiguous) {
                     var entries=Input(pages.Groups["pages"].Value,true);
-                    foreach(var item in entries) item.When="Список";
+                    foreach(var item in entries) item.ImportedList=true;
                     return entries;
                 }
-                throw new FormatException("Поддерживаемые строки не найдены. Нужен отчёт с [Data Error], badmemorylist или Bad Pages. Это не доказывает отсутствие ошибок.");
+                throw new FormatException(T.Unsupported);
             }
             return list;
         }
